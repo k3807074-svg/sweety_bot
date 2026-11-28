@@ -30,8 +30,13 @@ conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 cur = conn.cursor()
 cur.execute("""CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS applications (user_id INTEGER PRIMARY KEY, username TEXT)""")
-cur.execute("""CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS admins (
+    user_id INTEGER PRIMARY KEY,
+    tag TEXT
+)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS admin_activity (user_id INTEGER PRIMARY KEY, last_seen TEXT)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS trusted_users (user_id INTEGER PRIMARY KEY)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS accepted_stats (admin_id INTEGER PRIMARY KEY, count INTEGER DEFAULT 0)""")
 conn.commit()
 
 msg_storage = {}
@@ -39,7 +44,18 @@ msg_storage = {}
 class Form(StatesGroup):
     waiting_username = State()
 
-# Функция для обновления онлайна админа
+def is_privileged(user_id: int) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    cur.execute("SELECT 1 FROM trusted_users WHERE user_id=?", (user_id,))
+    return bool(cur.fetchone())
+
+def is_admin(user_id: int) -> bool:
+    if is_privileged(user_id):
+        return True
+    cur.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+    return bool(cur.fetchone())
+
 async def update_admin_activity(user_id: int):
     cur.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
     if cur.fetchone():
@@ -185,11 +201,9 @@ async def process_username(message: Message, state: FSMContext):
 async def accept(call: CallbackQuery):
     uid = call.from_user.id
     await update_admin_activity(uid)
-    if uid != OWNER_ID:
-        cur.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
-        if not cur.fetchone():
-            await call.answer("Нет прав.", show_alert=True)
-            return
+    if not is_admin(uid):
+        await call.answer("Нет прав.", show_alert=True)
+        return
 
     try:
         applicant_id = int(call.data.split("_")[1])
@@ -201,15 +215,173 @@ async def accept(call: CallbackQuery):
     applicant_username = row[0] if row else "—"
     admin_username = call.from_user.username or str(call.from_user.id)
 
+    cur.execute("INSERT INTO accepted_stats (admin_id, count) VALUES (?, 1) ON CONFLICT(admin_id) DO UPDATE SET count = count + 1", (uid,))
+    conn.commit()
+
     await safe_edit(
         call,
         f"Заявка пользователя {applicant_username} принята админом @{admin_username}"
     )
 
+@router.message(Command("sa"))
+async def sa(message: Message):
+    if message.chat.type != 'private':
+        return
+        
+    uid = message.from_user.id
+    
+    # Получаем статистику и тег пользователя
+    cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (uid,))
+    row = cur.fetchone()
+    count = row[0] if row else 0
+    
+    cur.execute("SELECT tag FROM admins WHERE user_id=?", (uid,))
+    tag_row = cur.fetchone()
+    tag = tag_row[0] if tag_row else None
+
+    name = message.from_user.username or str(uid)
+    tag_str = f" [{tag}]" if tag else ""
+
+    await message.answer(
+        f"📊 **Ваша статистика{tag_str}:**\n\n"
+        f"✅ Вы приняли заявок: **{count}**",
+        parse_mode="Markdown"
+    )
+
+@router.message(Command("setsa"))
+async def setsa(message: Message):
+    uid = message.from_user.id
+    
+    if not is_privileged(uid):
+        await message.answer("Команда доступна только владельцу или доверенным лицам.")
+        return
+
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].startswith("@"):
+        await message.answer("Формат: /setsa @username")
+        return
+
+    uname = parts[1].lstrip("@")
+
+    cur.execute("SELECT user_id, username FROM users WHERE lower(username)=lower(?)", (uname,))
+    row = cur.fetchone()
+    if not row:
+        await message.answer("Пользователь не найден в базе. Пусть он сначала запустит бота.")
+        return
+    
+    target_id, target_username = row
+
+    # Получаем статистику и тег
+    cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (target_id,))
+    stats_row = cur.fetchone()
+    count = stats_row[0] if stats_row else 0
+
+    cur.execute("SELECT tag FROM admins WHERE user_id=?", (target_id,))
+    tag_row = cur.fetchone()
+    tag = tag_row[0] if tag_row else None
+
+    tag_str = f" [{tag}]" if tag else ""
+
+    await message.answer(
+        f"📊 **Статистика @{target_username}{tag_str}:**\n\n"
+        f"✅ Принято заявок: **{count}**",
+        parse_mode="Markdown"
+    )
+
+@router.message(Command("setteg"))
+async def setteg(message: Message):
+    uid = message.from_user.id
+    
+    if not is_privileged(uid):
+        await message.answer("Команда доступна только владельцу или доверенным лицам.")
+        return
+
+    parts = message.text.split(maxsplit=3)
+    
+    if len(parts) < 3:
+        await message.answer("Формат: /setteg + @username Текст или /setteg - @username")
+        return
+
+    action = parts[1]
+    if action not in ("+", "-"):
+        await message.answer("Формат: /setteg + @username Текст или /setteg - @username")
+        return
+
+    if action == "-":
+        if len(parts) != 3 or not parts[2].startswith("@"):
+            await message.answer("Формат: /setteg - @username")
+            return
+        uname = parts[2].lstrip("@")
+        tag_text = None
+    else:
+        if len(parts) != 4 or not parts[2].startswith("@"):
+            await message.answer("Формат: /setteg + @username Текст")
+            return
+        uname = parts[2].lstrip("@")
+        tag_text = parts[3]
+
+    cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname,))
+    row = cur.fetchone()
+    if not row:
+        await message.answer("Пользователь не найден в базе.")
+        return
+    target_id = row[0]
+
+    cur.execute("SELECT 1 FROM admins WHERE user_id=?", (target_id,))
+    if not cur.fetchone():
+        await message.answer("Этот пользователь не является админом.")
+        return
+
+    if action == "+":
+        cur.execute("UPDATE admins SET tag=? WHERE user_id=?", (tag_text, target_id))
+        conn.commit()
+        await message.answer(f"✅ Админу @{uname} установлен тег: {tag_text}")
+    else:
+        cur.execute("UPDATE admins SET tag=NULL WHERE user_id=?", (target_id,))
+        conn.commit()
+        await message.answer(f"❌ Тег админа @{uname} удалён.")
+
+@router.message(Command("setdost"))
+async def setdost(message: Message):
+    if message.from_user.id != OWNER_ID:
+        await message.answer("Эта команда доступна только владельцу бота.")
+        return
+
+    parts = message.text.split()
+    if len(parts) != 3 or parts[1] not in ("+", "-") or not parts[2].startswith("@"):
+        await message.answer("Формат: /setdost + @username или /setdost - @username")
+        return
+
+    action, uname = parts[1], parts[2].lstrip("@")
+
+    cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname,))
+    row = cur.fetchone()
+    if not row:
+        await message.answer("Пользователь не найден в базе. Пусть он сначала запустит бота.")
+        return
+    target_id = row[0]
+
+    if action == "+":
+        cur.execute("INSERT OR IGNORE INTO trusted_users (user_id) VALUES (?)", (target_id,))
+        conn.commit()
+        await message.answer(f"✅ Пользователь @{uname} получил доступ к управлению ботом.")
+        try:
+            await bot.send_message(target_id, "🔑 Вам выдан доступ к управлению ботом (команды админов и рассылки).")
+        except Exception:
+            pass
+    else:
+        cur.execute("DELETE FROM trusted_users WHERE user_id=?", (target_id,))
+        conn.commit()
+        await message.answer(f"❌ Пользователь @{uname} лишён доступа к управлению ботом.")
+        try:
+            await bot.send_message(target_id, "🔒 Ваш доступ к управлению ботом был отозван.")
+        except Exception:
+            pass
+
 @router.message(Command("setadmins"))
 async def setadmins(message: Message):
-    if message.from_user.id != OWNER_ID:
-        await message.answer("Команда доступна только владельцу бота.")
+    if not is_privileged(message.from_user.id):
+        await message.answer("Команда доступна только владельцу или доверенным лицам.")
         return
 
     parts = message.text.split()
@@ -243,19 +415,42 @@ async def setadmins(message: Message):
         except Exception:
             pass
 
-# КОМАНДА ДЛЯ ПРОСМОТРА ОНЛАЙНА АДМИНОВ (доступна админам и владельцу)
+@router.message(Command("setmembers"))
+async def setmembers(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Команда доступна только админам бота.")
+        return
+
+    cur.execute("""
+        SELECT u.username, a.tag 
+        FROM admins a
+        JOIN users u ON a.user_id = u.user_id
+    """)
+    rows = cur.fetchall()
+    
+    if not rows:
+        await message.answer("Список админов пуст.")
+        return
+
+    total_admins = len(rows)
+    text = f"👥 **Всего админов:** {total_admins}\n\n"
+    text += "📋 **Список админов:**\n"
+    
+    for admin_name, tag in rows:
+        admin_display = f"@{admin_name}" if admin_name else "Без юзернейма"
+        if tag:
+            admin_display += f" [{tag}]"
+        text += f"• {admin_display}\n"
+        
+    await message.answer(text, parse_mode="Markdown")
+
 @router.message(Command("setadmonline"))
 async def setadmonline(message: Message):
-    uid = message.from_user.id
-    
-    # Проверка: владелец ИЛИ админ
-    if uid != OWNER_ID:
-        cur.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
-        if not cur.fetchone():
-            await message.answer("Команда доступна только админам бота.")
-            return
+    if not is_admin(message.from_user.id):
+        await message.answer("Команда доступна только админам бота.")
+        return
 
-    cur.execute("""SELECT u.username, a.last_seen 
+    cur.execute("""SELECT u.username, a.last_seen, adm.tag
                    FROM admins adm 
                    JOIN users u ON adm.user_id = u.user_id 
                    LEFT JOIN admin_activity a ON adm.user_id = a.user_id""")
@@ -268,8 +463,10 @@ async def setadmonline(message: Message):
     now = datetime.datetime.now()
     text = "👑 **Список админов:**\n\n"
     
-    for username, last_seen in rows:
+    for username, last_seen, tag in rows:
         name = f"@{username}" if username else "Без юзернейма"
+        if tag:
+            name += f" [{tag}]"
         
         if last_seen:
             last_seen_dt = datetime.datetime.fromisoformat(last_seen)
@@ -286,33 +483,57 @@ async def setadmonline(message: Message):
         
     await message.answer(text, parse_mode="Markdown")
 
-# НОВАЯ КОМАНДА /ahelp
 @router.message(Command("ahelp"))
 async def ahelp(message: Message):
     uid = message.from_user.id
     
-    # Проверка: владелец ИЛИ админ
-    if uid != OWNER_ID:
-        cur.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
-        if not cur.fetchone():
-            await message.answer("Команда доступна только админам бота.")
-            return
+    if not is_admin(uid):
+        await message.answer("Команда доступна только админам бота.")
+        return
 
-    text = (
-        "👑 **Команды для администраторов:**\n\n"
-        "🔹 `/setadmins + @username` — назначить пользователя админом.\n"
-        "🔹 `/setadmins - @username` — снять пользователя с поста админа.\n"
-        "🔹 `/setadmonline` — показать список всех админов и их статус (онлайн/оффлайн).\n"
-        "🔹 `/setnew Текст` — отправить рассылку всем пользователям (доступно только владельцу).\n"
-        "🔹 `/accept_N` — принять заявку (кнопка появляется в уведомлении).\n\n"
-        "💡 *Статус «Онлайн» обновляется, когда админ нажимает любую кнопку в боте.*"
-    )
+    if uid == OWNER_ID:
+        text = (
+            "👑 **Команды владельца:**\n\n"
+            "🔹 `/setdost + @username` — выдать доступ к управлению ботом.\n"
+            "🔹 `/setdost - @username` — забрать доступ.\n"
+            "🔹 `/setadmins + @username` — назначить админа.\n"
+            "🔹 `/setadmins - @username` — снять админа.\n"
+            "🔹 `/setteg + @username Текст` — установить тег админу.\n"
+            "🔹 `/setteg - @username` — удалить тег.\n"
+            "🔹 `/setnew Текст` — сделать рассылку всем пользователям.\n"
+            "🔹 `/setmembers` — список всех админов.\n"
+            "🔹 `/setadmonline` — онлайн-статус админов.\n"
+            "🔹 `/setsa @username` — посмотреть статистику другого админа.\n"
+            "🔹 `/sa` — ваша личная статистика.\n"
+        )
+    elif is_privileged(uid):
+        text = (
+            "🔑 **Команды доверенного лица:**\n\n"
+            "🔹 `/setadmins + @username` — назначить админа.\n"
+            "🔹 `/setadmins - @username` — снять админа.\n"
+            "🔹 `/setteg + @username Текст` — установить тег админу.\n"
+            "🔹 `/setteg - @username` — удалить тег.\n"
+            "🔹 `/setnew Текст` — сделать рассылку всем пользователям.\n"
+            "🔹 `/setmembers` — список всех админов.\n"
+            "🔹 `/setadmonline` — онлайн-статус админов.\n"
+            "🔹 `/setsa @username` — посмотреть статистику другого админа.\n"
+            "🔹 `/sa` — ваша личная статистика.\n"
+        )
+    else:
+        text = (
+            "👤 **Команды администратора:**\n\n"
+            "🔹 `/setmembers` — список всех админов.\n"
+            "🔹 `/setadmonline` — онлайн-статус админов.\n"
+            "🔹 `/sa` — ваша личная статистика.\n"
+            "🔹 `/accept_N` — принять заявку (кнопка в уведомлении).\n"
+        )
+        
     await message.answer(text, parse_mode="Markdown")
 
 @router.message(Command("setnew"))
 async def setnew(message: Message):
-    if message.from_user.id != OWNER_ID:
-        await message.answer("Команда доступна только владельцу бота.")
+    if not is_privileged(message.from_user.id):
+        await message.answer("Команда доступна только владельцу или доверенным лицам.")
         return
     text = message.text.replace("/setnew", "", 1).strip()
     if not text:
