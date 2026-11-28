@@ -31,10 +31,7 @@ conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 cur = conn.cursor()
 cur.execute("""CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS applications (user_id INTEGER PRIMARY KEY, username TEXT)""")
-cur.execute("""CREATE TABLE IF NOT EXISTS admins (
-    user_id INTEGER PRIMARY KEY,
-    tag TEXT
-)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS admin_activity (user_id INTEGER PRIMARY KEY, last_seen TEXT)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS trusted_users (user_id INTEGER PRIMARY KEY)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS accepted_stats (admin_id INTEGER PRIMARY KEY, count INTEGER DEFAULT 0)""")
@@ -70,14 +67,22 @@ async def get_target_id(text_input: str):
         return target_id
         
     uname_clean = text_input.lstrip("@")
-    
-    # Ищем в локальной базе без учета регистра
     cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname_clean,))
     row = cur.fetchone()
     if row:
         return row[0]
         
     return None
+
+def get_status(last_seen_str):
+    if not last_seen_str:
+        return "⚪ Нет данных"
+    last_seen = datetime.datetime.fromisoformat(last_seen_str)
+    diff = (datetime.datetime.now() - last_seen).total_seconds() / 60
+    if diff <= 15:
+        return "🟢 Онлайн"
+    else:
+        return f"🔴 Был(а) {int(diff)} мин. назад"
 
 def main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -125,7 +130,6 @@ async def show_main(call: CallbackQuery):
         msg = await call.message.answer(caption, reply_markup=main_kb())
     msg_storage[call.from_user.id] = msg.message_id
 
-# НОВАЯ КОМАНДА /debug
 @router.message(Command("debug"))
 async def debug(message: Message):
     if message.from_user.id != OWNER_ID:
@@ -134,13 +138,13 @@ async def debug(message: Message):
     cur.execute("SELECT user_id, username FROM users")
     users = cur.fetchall()
     
-    text = "🛠 **Отладка базы данных:**\n\n"
+    text = f"🛠 **Отладка:**\n\nПуть к базе: `{DB_FILE}`\n\n"
     if not users:
         text += "База данных пуста."
     else:
-        text += "Список сохраненных пользователей:\n"
+        text += "Список пользователей:\n"
         for u_id, u_name in users:
-            text += f"ID: `{u_id}` | Имя в базе: `{u_name}`\n"
+            text += f"ID: `{u_id}` | Имя: `{u_name}`\n"
             
     await message.answer(text, parse_mode="Markdown")
 
@@ -267,15 +271,9 @@ async def sa(message: Message):
     cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (uid,))
     row = cur.fetchone()
     count = row[0] if row else 0
-    
-    cur.execute("SELECT tag FROM admins WHERE user_id=?", (uid,))
-    tag_row = cur.fetchone()
-    tag = tag_row[0] if tag_row else None
-
-    tag_str = f" [{tag}]" if tag else ""
 
     await message.answer(
-        f"📊 **Ваша статистика{tag_str}:**\n\n"
+        f"📊 **Ваша статистика:**\n\n"
         f"✅ Вы приняли заявок: **{count}**",
         parse_mode="Markdown"
     )
@@ -306,98 +304,11 @@ async def setsa(message: Message):
     stats_row = cur.fetchone()
     count = stats_row[0] if stats_row else 0
 
-    cur.execute("SELECT tag FROM admins WHERE user_id=?", (target_id,))
-    tag_row = cur.fetchone()
-    tag = tag_row[0] if tag_row else None
-
-    tag_str = f" [{tag}]" if tag else ""
-
     await message.answer(
-        f"📊 **Статистика @{target_username}{tag_str}:**\n\n"
+        f"📊 **Статистика @{target_username}:**\n\n"
         f"✅ Принято заявок: **{count}**",
         parse_mode="Markdown"
     )
-
-@router.message(Command("setteg"))
-async def setteg(message: Message):
-    uid = message.from_user.id
-    
-    if not is_privileged(uid):
-        await message.answer("Команда доступна только владельцу или доверенным лицам.")
-        return
-
-    parts = message.text.split(maxsplit=3)
-    
-    if len(parts) < 3:
-        await message.answer("Формат: /setteg + @username Текст или /setteg - @username")
-        return
-
-    action = parts[1]
-    if action not in ("+", "-"):
-        await message.answer("Формат: /setteg + @username Текст или /setteg - @username")
-        return
-
-    if action == "-":
-        if len(parts) != 3:
-            await message.answer("Формат: /setteg - @username")
-            return
-        target_input = parts[2]
-        tag_text = None
-    else:
-        if len(parts) != 4:
-            await message.answer("Формат: /setteg + @username Текст")
-            return
-        target_input = parts[2]
-        tag_text = parts[3]
-
-    target_id = await get_target_id(target_input)
-    if not target_id:
-        await message.answer("Пользователь не найден. Нажмите /debug, чтобы посмотреть базу.")
-        return
-
-    cur.execute("SELECT tag FROM admins WHERE user_id=?", (target_id,))
-    tag_row = cur.fetchone()
-    if not tag_row:
-        await message.answer("Этот пользователь не является админом.")
-        return
-    old_tag = tag_row[0]
-
-    sender_username = message.from_user.username or "Владелец"
-    
-    display_name = target_input.lstrip("@") if not target_input.isdigit() else target_input
-
-    if action == "+":
-        cur.execute("UPDATE admins SET tag=? WHERE user_id=?", (tag_text, target_id))
-        conn.commit()
-        
-        await message.answer(f"⚔️ Вы дали тег: *{tag_text}* пользователю: @{display_name}", parse_mode="Markdown")
-        
-        try:
-            await bot.send_message(
-                target_id, 
-                f"⚔️ Вам присвоен тег: *{tag_text}* пользователем @{sender_username}",
-                parse_mode="Markdown"
-            )
-        except Exception:
-            pass
-    else:
-        if not old_tag:
-            await message.answer("У этого админа нет тега, нечего удалять.")
-            return
-            
-        cur.execute("UPDATE admins SET tag=NULL WHERE user_id=?", (target_id,))
-        conn.commit()
-        
-        await message.answer(f"⚔️ Вы убрали тег: *{old_tag}* пользователю @{display_name}", parse_mode="Markdown")
-        
-        try:
-            await bot.send_message(
-                target_id, 
-                f"⚔️ Вам был убран тег: *{old_tag}* пользователем @{sender_username}",
-                parse_mode="Markdown"
-            )
-        except Exception:
-            pass
 
 @router.message(Command("setdost"))
 async def setdost(message: Message):
@@ -473,6 +384,7 @@ async def setadmins(message: Message):
         except Exception:
             pass
 
+# ОБНОВЛЕННАЯ /setmembers С ОНЛАЙН-СТАТУСОМ
 @router.message(Command("setmembers"))
 async def setmembers(message: Message):
     if not is_admin(message.from_user.id):
@@ -480,9 +392,10 @@ async def setmembers(message: Message):
         return
 
     cur.execute("""
-        SELECT u.username, a.tag 
+        SELECT u.username, act.last_seen 
         FROM admins a
         JOIN users u ON a.user_id = u.user_id
+        LEFT JOIN admin_activity act ON a.user_id = act.user_id
     """)
     rows = cur.fetchall()
     
@@ -494,21 +407,21 @@ async def setmembers(message: Message):
     text = f"👥 **Всего админов:** {total_admins}\n\n"
     text += "📋 **Список админов:**\n"
     
-    for admin_name, tag in rows:
+    for admin_name, last_seen in rows:
         admin_display = f"@{admin_name}" if admin_name else "Без юзернейма"
-        if tag:
-            admin_display += f" [{tag}]"
-        text += f"• {admin_display}\n"
+        status = get_status(last_seen)
+        text += f"• {admin_display} — {status}\n"
         
     await message.answer(text, parse_mode="Markdown")
 
-@router.message(Command("setadmonline"))
-async def setadmonline(message: Message):
+# КОМАНДА /setonline (дублирует /setadmonline)
+@router.message(Command("setonline"))
+async def setonline(message: Message):
     if not is_admin(message.from_user.id):
         await message.answer("Команда доступна только админам бота.")
         return
 
-    cur.execute("""SELECT u.username, a.last_seen, adm.tag
+    cur.execute("""SELECT u.username, a.last_seen
                    FROM admins adm 
                    JOIN users u ON adm.user_id = u.user_id 
                    LEFT JOIN admin_activity a ON adm.user_id = a.user_id""")
@@ -518,25 +431,36 @@ async def setadmonline(message: Message):
         await message.answer("Список админов пуст.")
         return
 
-    now = datetime.datetime.now()
-    text = "👑 **Список админов:**\n\n"
+    text = "👑 **Онлайн-статус админов:**\n\n"
     
-    for username, last_seen, tag in rows:
+    for username, last_seen in rows:
         name = f"@{username}" if username else "Без юзернейма"
-        if tag:
-            name += f" [{tag}]"
+        status = get_status(last_seen)
+        text += f"{name} — {status}\n"
         
-        if last_seen:
-            last_seen_dt = datetime.datetime.fromisoformat(last_seen)
-            diff = (now - last_seen_dt).total_seconds() / 60
-            
-            if diff <= 15:
-                status = "🟢 Онлайн"
-            else:
-                status = f"🔴 Был(а) в сети {int(diff)} мин. назад"
-        else:
-            status = "⚪ Нет данных"
-            
+    await message.answer(text, parse_mode="Markdown")
+
+@router.message(Command("setadmonline"))
+async def setadmonline(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Команда доступна только админам бота.")
+        return
+
+    cur.execute("""SELECT u.username, a.last_seen
+                   FROM admins adm 
+                   JOIN users u ON adm.user_id = u.user_id 
+                   LEFT JOIN admin_activity a ON adm.user_id = a.user_id""")
+    rows = cur.fetchall()
+    
+    if not rows:
+        await message.answer("Список админов пуст.")
+        return
+
+    text = "👑 **Онлайн-статус админов:**\n\n"
+    
+    for username, last_seen in rows:
+        name = f"@{username}" if username else "Без юзернейма"
+        status = get_status(last_seen)
         text += f"{name} — {status}\n"
         
     await message.answer(text, parse_mode="Markdown")
@@ -556,11 +480,9 @@ async def ahelp(message: Message):
             "🔹 `/setdost - @username` — забрать доступ.\n"
             "🔹 `/setadmins + @username` — назначить админа.\n"
             "🔹 `/setadmins - @username` — снять админа.\n"
-            "🔹 `/setteg + @username Текст` — установить тег админу.\n"
-            "🔹 `/setteg - @username` — удалить тег.\n"
             "🔹 `/setnew Текст` — сделать рассылку всем пользователям.\n"
-            "🔹 `/setmembers` — список всех админов.\n"
-            "🔹 `/setadmonline` — онлайн-статус админов.\n"
+            "🔹 `/setmembers` — список всех админов с их статусом.\n"
+            "🔹 `/setonline` — онлайн-статус админов.\n"
             "🔹 `/setsa @username` — посмотреть статистику другого админа.\n"
             "🔹 `/sa` — ваша личная статистика.\n"
         )
@@ -569,19 +491,17 @@ async def ahelp(message: Message):
             "🔑 **Команды доверенного лица:**\n\n"
             "🔹 `/setadmins + @username` — назначить админа.\n"
             "🔹 `/setadmins - @username` — снять админа.\n"
-            "🔹 `/setteg + @username Текст` — установить тег админу.\n"
-            "🔹 `/setteg - @username` — убрать тег.\n"
             "🔹 `/setnew Текст` — сделать рассылку всем пользователям.\n"
-            "🔹 `/setmembers` — список всех админов.\n"
-            "🔹 `/setadmonline` — онлайн-статус админов.\n"
+            "🔹 `/setmembers` — список всех админов с их статусом.\n"
+            "🔹 `/setonline` — онлайн-статус админов.\n"
             "🔹 `/setsa @username` — посмотреть статистику другого админа.\n"
             "🔹 `/sa` — ваша личная статистика.\n"
         )
     else:
         text = (
             "👤 **Команды администратора:**\n\n"
-            "🔹 `/setmembers` — список всех админов.\n"
-            "🔹 `/setadmonline` — онлайн-статус админов.\n"
+            "🔹 `/setmembers` — список всех админов с их статусом.\n"
+            "🔹 `/setonline` — онлайн-статус админов.\n"
             "🔹 `/sa` — ваша личная статистика.\n"
             "🔹 `/accept_N` — принять заявку (кнопка в уведомлении).\n"
         )
