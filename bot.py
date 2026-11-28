@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 import os
+import datetime
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import CommandStart, Command
@@ -8,14 +9,15 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 
-# Токен и ID берутся из настроек сервера Railway
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+# ВАШИ ДАННЫЕ
+BOT_TOKEN = "8989590381:AAGtF7ZOJcR_j93syd1SwbETj7mNEwIxCEk"
+OWNER_ID = 6996438891
 
-# Путь для базы данных (на Railway это будет постоянный диск)
+# Путь для базы данных
 DB_PATH = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ".")
 DB_FILE = os.path.join(DB_PATH, "sweety.db")
 
+# ВАША КАРТИНКА
 PHOTO_URL = "https://i.ibb.co/cX6dJ2JS/Screenshot-20261128-140431-com-android-chrome-Custom-Tab-Activity-edit-1459284823916605.jpg"
 
 bot = Bot(token=BOT_TOKEN)
@@ -29,12 +31,21 @@ cur = conn.cursor()
 cur.execute("""CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS applications (user_id INTEGER PRIMARY KEY, username TEXT)""")
 cur.execute("""CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS admin_activity (user_id INTEGER PRIMARY KEY, last_seen TEXT)""")
 conn.commit()
 
 msg_storage = {}
 
 class Form(StatesGroup):
     waiting_username = State()
+
+# Функция для обновления онлайна админа
+async def update_admin_activity(user_id: int):
+    cur.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+    if cur.fetchone():
+        now = datetime.datetime.now().isoformat()
+        cur.execute("INSERT OR REPLACE INTO admin_activity (user_id, last_seen) VALUES (?, ?)", (user_id, now))
+        conn.commit()
 
 def main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -67,10 +78,20 @@ async def safe_edit(call: CallbackQuery, text: str, reply_markup=None):
         msg_storage[call.from_user.id] = msg.message_id
 
 async def show_main(call: CallbackQuery):
-    if call.message.photo:
-        await safe_edit(call, "Главное меню", main_kb())
+    caption = (
+        'Привет, чтобы вступить в нашу тиму нажми "Подать заявку". '
+        'Краткую информацию о нас можешь посмотреть, нажав на "Информация"'
+    )
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+        
+    if PHOTO_URL:
+        msg = await call.message.answer_photo(photo=PHOTO_URL, caption=caption, reply_markup=main_kb())
     else:
-        await safe_edit(call, "Главное меню", main_kb())
+        msg = await call.message.answer(caption, reply_markup=main_kb())
+    msg_storage[call.from_user.id] = msg.message_id
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -79,6 +100,7 @@ async def start(message: Message, state: FSMContext):
     cur.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
                 (uid, message.from_user.username or ""))
     conn.commit()
+    await update_admin_activity(uid)
 
     caption = (
         'Привет, чтобы вступить в нашу тиму нажми "Подать заявку". '
@@ -93,18 +115,25 @@ async def start(message: Message, state: FSMContext):
 @router.callback_query(F.data == "back_main")
 async def back_main(call: CallbackQuery, state: FSMContext):
     await state.clear()
+    await update_admin_activity(call.from_user.id)
     await show_main(call)
 
 @router.callback_query(F.data == "info")
 async def info(call: CallbackQuery):
+    await update_admin_activity(call.from_user.id)
     await safe_edit(call, INFO_TEXT, back_kb())
 
 @router.callback_query(F.data == "apply")
 async def apply(call: CallbackQuery, state: FSMContext):
     uid = call.from_user.id
+    await update_admin_activity(uid)
     cur.execute("SELECT 1 FROM applications WHERE user_id=?", (uid,))
     if cur.fetchone():
-        await call.answer("Вы уже подали заявку.", show_alert=True)
+        await safe_edit(
+            call, 
+            "Вы уже подавали заявку. Пожалуйста, ожидайте ответа менеджера.", 
+            back_kb()
+        )
         return
     await safe_edit(call, "Напишите ваш юзернейм (пример: @hilon)", back_kb())
     await state.set_state(Form.waiting_username)
@@ -155,6 +184,7 @@ async def process_username(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("accept_"))
 async def accept(call: CallbackQuery):
     uid = call.from_user.id
+    await update_admin_activity(uid)
     if uid != OWNER_ID:
         cur.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
         if not cur.fetchone():
@@ -212,6 +242,72 @@ async def setadmins(message: Message):
             await bot.send_message(target_id, "🎮 Вы сняты с поста админа бота. Спасибо за работу")
         except Exception:
             pass
+
+# КОМАНДА ДЛЯ ПРОСМОТРА ОНЛАЙНА АДМИНОВ (доступна админам и владельцу)
+@router.message(Command("setadmonline"))
+async def setadmonline(message: Message):
+    uid = message.from_user.id
+    
+    # Проверка: владелец ИЛИ админ
+    if uid != OWNER_ID:
+        cur.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
+        if not cur.fetchone():
+            await message.answer("Команда доступна только админам бота.")
+            return
+
+    cur.execute("""SELECT u.username, a.last_seen 
+                   FROM admins adm 
+                   JOIN users u ON adm.user_id = u.user_id 
+                   LEFT JOIN admin_activity a ON adm.user_id = a.user_id""")
+    rows = cur.fetchall()
+    
+    if not rows:
+        await message.answer("Список админов пуст.")
+        return
+
+    now = datetime.datetime.now()
+    text = "👑 **Список админов:**\n\n"
+    
+    for username, last_seen in rows:
+        name = f"@{username}" if username else "Без юзернейма"
+        
+        if last_seen:
+            last_seen_dt = datetime.datetime.fromisoformat(last_seen)
+            diff = (now - last_seen_dt).total_seconds() / 60
+            
+            if diff <= 15:
+                status = "🟢 Онлайн"
+            else:
+                status = f"🔴 Был(а) в сети {int(diff)} мин. назад"
+        else:
+            status = "⚪ Нет данных"
+            
+        text += f"{name} — {status}\n"
+        
+    await message.answer(text, parse_mode="Markdown")
+
+# НОВАЯ КОМАНДА /ahelp
+@router.message(Command("ahelp"))
+async def ahelp(message: Message):
+    uid = message.from_user.id
+    
+    # Проверка: владелец ИЛИ админ
+    if uid != OWNER_ID:
+        cur.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
+        if not cur.fetchone():
+            await message.answer("Команда доступна только админам бота.")
+            return
+
+    text = (
+        "👑 **Команды для администраторов:**\n\n"
+        "🔹 `/setadmins + @username` — назначить пользователя админом.\n"
+        "🔹 `/setadmins - @username` — снять пользователя с поста админа.\n"
+        "🔹 `/setadmonline` — показать список всех админов и их статус (онлайн/оффлайн).\n"
+        "🔹 `/setnew Текст` — отправить рассылку всем пользователям (доступно только владельцу).\n"
+        "🔹 `/accept_N` — принять заявку (кнопка появляется в уведомлении).\n\n"
+        "💡 *Статус «Онлайн» обновляется, когда админ нажимает любую кнопку в боте.*"
+    )
+    await message.answer(text, parse_mode="Markdown")
 
 @router.message(Command("setnew"))
 async def setnew(message: Message):
