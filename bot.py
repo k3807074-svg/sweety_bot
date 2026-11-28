@@ -64,8 +64,24 @@ async def update_admin_activity(user_id: int):
         cur.execute("INSERT OR REPLACE INTO admin_activity (user_id, last_seen) VALUES (?, ?)", (user_id, now))
         conn.commit()
 
-async def get_user_id_by_username(uname: str):
-    uname_clean = uname.lstrip("@")
+async def get_target_id(text_input: str):
+    """Ищет пользователя по @username или по числовому ID."""
+    # Если ввели ID (только цифры)
+    if text_input.isdigit():
+        target_id = int(text_input)
+        cur.execute("SELECT 1 FROM users WHERE user_id=?", (target_id,))
+        if not cur.fetchone():
+            # Пробуем получить инфу и добавить в базу
+            try:
+                chat = await bot.get_chat(target_id)
+                cur.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)", (chat.id, chat.username or ""))
+                conn.commit()
+            except Exception:
+                return None
+        return target_id
+        
+    # Если ввели юзернейм
+    uname_clean = text_input.lstrip("@")
     cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname_clean,))
     row = cur.fetchone()
     if row:
@@ -269,20 +285,18 @@ async def setsa(message: Message):
         return
 
     parts = message.text.split()
-    if len(parts) != 2 or not parts[1].startswith("@"):
-        await message.answer("Формат: /setsa @username")
+    if len(parts) != 2:
+        await message.answer("Формат: /setsa @username или /setsa ID")
         return
 
-    uname = parts[1]
-    target_id = await get_user_id_by_username(uname)
-    
+    target_id = await get_target_id(parts[1])
     if not target_id:
         await message.answer("Пользователь не найден в Telegram.")
         return
 
     cur.execute("SELECT username FROM users WHERE user_id=?", (target_id,))
     target_username_row = cur.fetchone()
-    target_username = target_username_row[0] if target_username_row else uname.lstrip("@")
+    target_username = target_username_row[0] if target_username_row else str(target_id)
 
     cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (target_id,))
     stats_row = cur.fetchone()
@@ -320,19 +334,19 @@ async def setteg(message: Message):
         return
 
     if action == "-":
-        if len(parts) != 3 or not parts[2].startswith("@"):
+        if len(parts) != 3:
             await message.answer("Формат: /setteg - @username")
             return
-        uname = parts[2].lstrip("@")
+        target_input = parts[2]
         tag_text = None
     else:
-        if len(parts) != 4 or not parts[2].startswith("@"):
+        if len(parts) != 4:
             await message.answer("Формат: /setteg + @username Текст")
             return
-        uname = parts[2].lstrip("@")
+        target_input = parts[2]
         tag_text = parts[3]
 
-    target_id = await get_user_id_by_username(uname)
+    target_id = await get_target_id(target_input)
     if not target_id:
         await message.answer("Пользователь не найден в Telegram.")
         return
@@ -345,12 +359,14 @@ async def setteg(message: Message):
     old_tag = tag_row[0]
 
     sender_username = message.from_user.username or "Владелец"
+    
+    display_name = target_input.lstrip("@") if not target_input.isdigit() else target_input
 
     if action == "+":
         cur.execute("UPDATE admins SET tag=? WHERE user_id=?", (tag_text, target_id))
         conn.commit()
         
-        await message.answer(f"⚔️ Вы дали тег: *{tag_text}* пользователю: @{uname}", parse_mode="Markdown")
+        await message.answer(f"⚔️ Вы дали тег: *{tag_text}* пользователю: @{display_name}", parse_mode="Markdown")
         
         try:
             await bot.send_message(
@@ -368,7 +384,7 @@ async def setteg(message: Message):
         cur.execute("UPDATE admins SET tag=NULL WHERE user_id=?", (target_id,))
         conn.commit()
         
-        await message.answer(f"⚔️ Вы убрали тег: *{old_tag}* пользователю @{uname}", parse_mode="Markdown")
+        await message.answer(f"⚔️ Вы убрали тег: *{old_tag}* пользователю @{display_name}", parse_mode="Markdown")
         
         try:
             await bot.send_message(
@@ -386,21 +402,23 @@ async def setdost(message: Message):
         return
 
     parts = message.text.split()
-    if len(parts) != 3 or parts[1] not in ("+", "-") or not parts[2].startswith("@"):
+    if len(parts) != 3 or parts[1] not in ("+", "-"):
         await message.answer("Формат: /setdost + @username или /setdost - @username")
         return
 
-    action, uname = parts[1], parts[2].lstrip("@")
+    action, target_input = parts[1], parts[2]
 
-    target_id = await get_user_id_by_username(uname)
+    target_id = await get_target_id(target_input)
     if not target_id:
         await message.answer("Пользователь не найден в Telegram.")
         return
+        
+    display_name = target_input.lstrip("@") if not target_input.isdigit() else target_input
 
     if action == "+":
         cur.execute("INSERT OR IGNORE INTO trusted_users (user_id) VALUES (?)", (target_id,))
         conn.commit()
-        await message.answer(f"🏆 Вы дали доступ @{uname}")
+        await message.answer(f"🏆 Вы дали доступ @{display_name}")
         try:
             await bot.send_message(target_id, "🔑 Вам выдан доступ к управлению ботом (команды админов и рассылки).")
         except Exception:
@@ -408,7 +426,7 @@ async def setdost(message: Message):
     else:
         cur.execute("DELETE FROM trusted_users WHERE user_id=?", (target_id,))
         conn.commit()
-        await message.answer(f"❌ Вы забрали доступ у @{uname}")
+        await message.answer(f"❌ Вы забрали доступ у @{display_name}")
         try:
             await bot.send_message(target_id, "🔒 Ваш доступ к управлению ботом был отозван.")
         except Exception:
@@ -421,21 +439,23 @@ async def setadmins(message: Message):
         return
 
     parts = message.text.split()
-    if len(parts) != 3 or parts[1] not in ("+", "-") or not parts[2].startswith("@"):
+    if len(parts) != 3 or parts[1] not in ("+", "-"):
         await message.answer("Формат: /setadmins + @username или /setadmins - @username")
         return
 
-    action, uname = parts[1], parts[2].lstrip("@")
+    action, target_input = parts[1], parts[2]
 
-    target_id = await get_user_id_by_username(uname)
+    target_id = await get_target_id(target_input)
     if not target_id:
         await message.answer("Пользователь не найден в Telegram.")
         return
 
+    display_name = target_input.lstrip("@") if not target_input.isdigit() else target_input
+
     if action == "+":
         cur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (target_id,))
         conn.commit()
-        await message.answer(f"Вы назначили на пост администратора @{uname}")
+        await message.answer(f"Вы назначили на пост администратора @{display_name}")
         try:
             await bot.send_message(target_id, "🗽 Вы назначены админом бота")
         except Exception:
@@ -443,7 +463,7 @@ async def setadmins(message: Message):
     else:
         cur.execute("DELETE FROM admins WHERE user_id=?", (target_id,))
         conn.commit()
-        await message.answer(f"Вы сняли с поста администратора @{uname}")
+        await message.answer(f"Вы сняли с поста администратора @{display_name}")
         try:
             await bot.send_message(target_id, "🎮 Вы сняты с поста админа бота. Спасибо за работу")
         except Exception:
@@ -564,7 +584,6 @@ async def ahelp(message: Message):
         
     await message.answer(text, parse_mode="Markdown")
 
-# ОБНОВЛЕННАЯ КОМАНДА /setnew
 @router.message(Command("setnew"))
 async def setnew(message: Message):
     if not is_privileged(message.from_user.id):
@@ -580,16 +599,15 @@ async def setnew(message: Message):
     ok = 0
     errors = 0
     
-    # Отправляем сообщение о начале рассылки
     status_msg = await message.answer(f"⏳ Начинаю рассылку для {len(users)} пользователей...")
 
     for u in users:
         try:
             await bot.send_message(u, text)
             ok += 1
-            await asyncio.sleep(0.05) # Небольшая пауза, чтобы Telegram не выдал ошибку лимита
+            await asyncio.sleep(0.05)
         except Exception as e:
-            print(f"Ошибка при отправке пользователю {u}: {e}") # Выводим ошибку в консоль Railway
+            print(f"Ошибка при отправке пользователю {u}: {e}")
             errors += 1
             pass
             
