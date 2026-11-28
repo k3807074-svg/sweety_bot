@@ -229,8 +229,6 @@ async def sa(message: Message):
         return
         
     uid = message.from_user.id
-    
-    # Получаем статистику и тег пользователя
     cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (uid,))
     row = cur.fetchone()
     count = row[0] if row else 0
@@ -239,7 +237,6 @@ async def sa(message: Message):
     tag_row = cur.fetchone()
     tag = tag_row[0] if tag_row else None
 
-    name = message.from_user.username or str(uid)
     tag_str = f" [{tag}]" if tag else ""
 
     await message.answer(
@@ -271,7 +268,6 @@ async def setsa(message: Message):
     
     target_id, target_username = row
 
-    # Получаем статистику и тег
     cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (target_id,))
     stats_row = cur.fetchone()
     count = stats_row[0] if stats_row else 0
@@ -327,20 +323,49 @@ async def setteg(message: Message):
         return
     target_id = row[0]
 
-    cur.execute("SELECT 1 FROM admins WHERE user_id=?", (target_id,))
-    if not cur.fetchone():
+    cur.execute("SELECT tag FROM admins WHERE user_id=?", (target_id,))
+    tag_row = cur.fetchone()
+    if not tag_row:
         await message.answer("Этот пользователь не является админом.")
         return
+    old_tag = tag_row[0]
+
+    sender_username = message.from_user.username or "Владелец"
 
     if action == "+":
         cur.execute("UPDATE admins SET tag=? WHERE user_id=?", (tag_text, target_id))
         conn.commit()
-        await message.answer(f"✅ Админу @{uname} установлен тег: {tag_text}")
+        
+        await message.answer(f"⚔️ Вы дали тег: *{tag_text}* пользователю: @{uname}", parse_mode="Markdown")
+        
+        try:
+            await bot.send_message(
+                target_id, 
+                f"⚔️ Вам присвоен тег: *{tag_text}* пользователем @{sender_username}",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
     else:
+        if not old_tag:
+            await message.answer("У этого админа нет тега, нечего удалять.")
+            return
+            
         cur.execute("UPDATE admins SET tag=NULL WHERE user_id=?", (target_id,))
         conn.commit()
-        await message.answer(f"❌ Тег админа @{uname} удалён.")
+        
+        await message.answer(f"⚔️ Вы убрали тег: *{old_tag}* пользователю @{uname}", parse_mode="Markdown")
+        
+        try:
+            await bot.send_message(
+                target_id, 
+                f"⚔️ Вам был убран тег: *{old_tag}* пользователем @{sender_username}",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
 
+# КОМАНДА /setdost С ДОБАВЛЕННЫМ УВЕДОМЛЕНИЕМ
 @router.message(Command("setdost"))
 async def setdost(message: Message):
     if message.from_user.id != OWNER_ID:
@@ -364,7 +389,8 @@ async def setdost(message: Message):
     if action == "+":
         cur.execute("INSERT OR IGNORE INTO trusted_users (user_id) VALUES (?)", (target_id,))
         conn.commit()
-        await message.answer(f"✅ Пользователь @{uname} получил доступ к управлению ботом.")
+        # Добавлено сообщение владельцу
+        await message.answer(f"🏆 Вы дали доступ @{uname}")
         try:
             await bot.send_message(target_id, "🔑 Вам выдан доступ к управлению ботом (команды админов и рассылки).")
         except Exception:
@@ -372,7 +398,7 @@ async def setdost(message: Message):
     else:
         cur.execute("DELETE FROM trusted_users WHERE user_id=?", (target_id,))
         conn.commit()
-        await message.answer(f"❌ Пользователь @{uname} лишён доступа к управлению ботом.")
+        await message.answer(f"❌ Вы забрали доступ у @{uname}")
         try:
             await bot.send_message(target_id, "🔒 Ваш доступ к управлению ботом был отозван.")
         except Exception:
