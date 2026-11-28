@@ -65,34 +65,19 @@ async def update_admin_activity(user_id: int):
         conn.commit()
 
 async def get_target_id(text_input: str):
-    """Ищет пользователя по @username или по числовому ID."""
-    # Если ввели ID (только цифры)
     if text_input.isdigit():
         target_id = int(text_input)
-        cur.execute("SELECT 1 FROM users WHERE user_id=?", (target_id,))
-        if not cur.fetchone():
-            # Пробуем получить инфу и добавить в базу
-            try:
-                chat = await bot.get_chat(target_id)
-                cur.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)", (chat.id, chat.username or ""))
-                conn.commit()
-            except Exception:
-                return None
         return target_id
         
-    # Если ввели юзернейм
     uname_clean = text_input.lstrip("@")
+    
+    # Ищем в локальной базе без учета регистра
     cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname_clean,))
     row = cur.fetchone()
     if row:
         return row[0]
-    try:
-        chat = await bot.get_chat(f"@{uname_clean}")
-        cur.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)", (chat.id, chat.username))
-        conn.commit()
-        return chat.id
-    except TelegramBadRequest:
-        return None
+        
+    return None
 
 def main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -139,6 +124,25 @@ async def show_main(call: CallbackQuery):
     else:
         msg = await call.message.answer(caption, reply_markup=main_kb())
     msg_storage[call.from_user.id] = msg.message_id
+
+# НОВАЯ КОМАНДА /debug
+@router.message(Command("debug"))
+async def debug(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+
+    cur.execute("SELECT user_id, username FROM users")
+    users = cur.fetchall()
+    
+    text = "🛠 **Отладка базы данных:**\n\n"
+    if not users:
+        text += "База данных пуста."
+    else:
+        text += "Список сохраненных пользователей:\n"
+        for u_id, u_name in users:
+            text += f"ID: `{u_id}` | Имя в базе: `{u_name}`\n"
+            
+    await message.answer(text, parse_mode="Markdown")
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -291,7 +295,7 @@ async def setsa(message: Message):
 
     target_id = await get_target_id(parts[1])
     if not target_id:
-        await message.answer("Пользователь не найден в Telegram.")
+        await message.answer("Пользователь не найден. Нажмите /debug, чтобы посмотреть базу.")
         return
 
     cur.execute("SELECT username FROM users WHERE user_id=?", (target_id,))
@@ -348,7 +352,7 @@ async def setteg(message: Message):
 
     target_id = await get_target_id(target_input)
     if not target_id:
-        await message.answer("Пользователь не найден в Telegram.")
+        await message.answer("Пользователь не найден. Нажмите /debug, чтобы посмотреть базу.")
         return
 
     cur.execute("SELECT tag FROM admins WHERE user_id=?", (target_id,))
@@ -410,7 +414,7 @@ async def setdost(message: Message):
 
     target_id = await get_target_id(target_input)
     if not target_id:
-        await message.answer("Пользователь не найден в Telegram.")
+        await message.answer("Пользователь не найден. Нажмите /debug, чтобы посмотреть базу.")
         return
         
     display_name = target_input.lstrip("@") if not target_input.isdigit() else target_input
@@ -447,7 +451,7 @@ async def setadmins(message: Message):
 
     target_id = await get_target_id(target_input)
     if not target_id:
-        await message.answer("Пользователь не найден в Telegram.")
+        await message.answer("Пользователь не найден. Нажмите /debug, чтобы посмотреть базу.")
         return
 
     display_name = target_input.lstrip("@") if not target_input.isdigit() else target_input
