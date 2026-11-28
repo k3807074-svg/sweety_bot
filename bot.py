@@ -8,6 +8,7 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.exceptions import TelegramBadRequest
 
 # ВАШИ ДАННЫЕ
 BOT_TOKEN = "8989590381:AAGtF7ZOJcR_j93syd1SwbETj7mNEwIxCEk"
@@ -63,6 +64,20 @@ async def update_admin_activity(user_id: int):
         cur.execute("INSERT OR REPLACE INTO admin_activity (user_id, last_seen) VALUES (?, ?)", (user_id, now))
         conn.commit()
 
+async def get_user_id_by_username(uname: str):
+    uname_clean = uname.lstrip("@")
+    cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname_clean,))
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    try:
+        chat = await bot.get_chat(f"@{uname_clean}")
+        cur.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)", (chat.id, chat.username))
+        conn.commit()
+        return chat.id
+    except TelegramBadRequest:
+        return None
+
 def main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Подать заявку", callback_data="apply")],
@@ -113,7 +128,7 @@ async def show_main(call: CallbackQuery):
 async def start(message: Message, state: FSMContext):
     await state.clear()
     uid = message.from_user.id
-    cur.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
+    cur.execute("INSERT OR REPLACE INTO users (user_id, username) VALUES (?, ?)",
                 (uid, message.from_user.username or ""))
     conn.commit()
     await update_admin_activity(uid)
@@ -258,15 +273,16 @@ async def setsa(message: Message):
         await message.answer("Формат: /setsa @username")
         return
 
-    uname = parts[1].lstrip("@")
-
-    cur.execute("SELECT user_id, username FROM users WHERE lower(username)=lower(?)", (uname,))
-    row = cur.fetchone()
-    if not row:
-        await message.answer("Пользователь не найден в базе. Пусть он сначала запустит бота.")
-        return
+    uname = parts[1]
+    target_id = await get_user_id_by_username(uname)
     
-    target_id, target_username = row
+    if not target_id:
+        await message.answer("Пользователь не найден в Telegram.")
+        return
+
+    cur.execute("SELECT username FROM users WHERE user_id=?", (target_id,))
+    target_username_row = cur.fetchone()
+    target_username = target_username_row[0] if target_username_row else uname.lstrip("@")
 
     cur.execute("SELECT count FROM accepted_stats WHERE admin_id=?", (target_id,))
     stats_row = cur.fetchone()
@@ -316,12 +332,10 @@ async def setteg(message: Message):
         uname = parts[2].lstrip("@")
         tag_text = parts[3]
 
-    cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname,))
-    row = cur.fetchone()
-    if not row:
-        await message.answer("Пользователь не найден в базе.")
+    target_id = await get_user_id_by_username(uname)
+    if not target_id:
+        await message.answer("Пользователь не найден в Telegram.")
         return
-    target_id = row[0]
 
     cur.execute("SELECT tag FROM admins WHERE user_id=?", (target_id,))
     tag_row = cur.fetchone()
@@ -365,7 +379,6 @@ async def setteg(message: Message):
         except Exception:
             pass
 
-# КОМАНДА /setdost С ДОБАВЛЕННЫМ УВЕДОМЛЕНИЕМ
 @router.message(Command("setdost"))
 async def setdost(message: Message):
     if message.from_user.id != OWNER_ID:
@@ -379,17 +392,14 @@ async def setdost(message: Message):
 
     action, uname = parts[1], parts[2].lstrip("@")
 
-    cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname,))
-    row = cur.fetchone()
-    if not row:
-        await message.answer("Пользователь не найден в базе. Пусть он сначала запустит бота.")
+    target_id = await get_user_id_by_username(uname)
+    if not target_id:
+        await message.answer("Пользователь не найден в Telegram.")
         return
-    target_id = row[0]
 
     if action == "+":
         cur.execute("INSERT OR IGNORE INTO trusted_users (user_id) VALUES (?)", (target_id,))
         conn.commit()
-        # Добавлено сообщение владельцу
         await message.answer(f"🏆 Вы дали доступ @{uname}")
         try:
             await bot.send_message(target_id, "🔑 Вам выдан доступ к управлению ботом (команды админов и рассылки).")
@@ -417,12 +427,10 @@ async def setadmins(message: Message):
 
     action, uname = parts[1], parts[2].lstrip("@")
 
-    cur.execute("SELECT user_id FROM users WHERE lower(username)=lower(?)", (uname,))
-    row = cur.fetchone()
-    if not row:
-        await message.answer("Пользователь не найден. Пусть он сначала запустит бота.")
+    target_id = await get_user_id_by_username(uname)
+    if not target_id:
+        await message.answer("Пользователь не найден в Telegram.")
         return
-    target_id = row[0]
 
     if action == "+":
         cur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (target_id,))
@@ -538,7 +546,7 @@ async def ahelp(message: Message):
             "🔹 `/setadmins + @username` — назначить админа.\n"
             "🔹 `/setadmins - @username` — снять админа.\n"
             "🔹 `/setteg + @username Текст` — установить тег админу.\n"
-            "🔹 `/setteg - @username` — удалить тег.\n"
+            "🔹 `/setteg - @username` — убрать тег.\n"
             "🔹 `/setnew Текст` — сделать рассылку всем пользователям.\n"
             "🔹 `/setmembers` — список всех админов.\n"
             "🔹 `/setadmonline` — онлайн-статус админов.\n"
@@ -556,6 +564,7 @@ async def ahelp(message: Message):
         
     await message.answer(text, parse_mode="Markdown")
 
+# ОБНОВЛЕННАЯ КОМАНДА /setnew
 @router.message(Command("setnew"))
 async def setnew(message: Message):
     if not is_privileged(message.from_user.id):
@@ -569,13 +578,22 @@ async def setnew(message: Message):
     cur.execute("SELECT user_id FROM users")
     users = [r[0] for r in cur.fetchall()]
     ok = 0
+    errors = 0
+    
+    # Отправляем сообщение о начале рассылки
+    status_msg = await message.answer(f"⏳ Начинаю рассылку для {len(users)} пользователей...")
+
     for u in users:
         try:
             await bot.send_message(u, text)
             ok += 1
-        except Exception:
+            await asyncio.sleep(0.05) # Небольшая пауза, чтобы Telegram не выдал ошибку лимита
+        except Exception as e:
+            print(f"Ошибка при отправке пользователю {u}: {e}") # Выводим ошибку в консоль Railway
+            errors += 1
             pass
-    await message.answer(f"Рассылка отправлена: {ok} из {len(users)}")
+            
+    await status_msg.edit_text(f"✅ Рассылка завершена.\nУспешно: {ok}\nОшибок: {errors}")
 
 async def main():
     print("Бот запущен...")
